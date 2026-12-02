@@ -76,7 +76,17 @@ var me=null;                 // {uid,email,name}
 var game="menu", adapter=null, mode=null;
 var friends=[];              // raw entries from accounts/{uid}.friends
 var info={};                 // entry -> {email,uid,name,presence}
-var inbox=[];                // own partyInbox
+var inbox=[];                // party invites: own partyInbox plus invites friends left in their own outbox
+/* Outboxes: a request, an answer or an invite is written into the SENDER's own
+   accounts doc (which every account may always write), and the other player's
+   page finds it by querying accounts for its own email:
+     reqTo  [emails]  + sentRequests (the details)   friend requests sent
+     okTo   [emails]  + okIds [ids]                  requests accepted
+     noIds  [ids]                                    requests declined
+     invTo  [emails]  + outInvites [{id,to,game,code,ts,fromName}]
+   The old way (writing into the other player's doc) is still tried as well, for
+   databases whose rules allow it. */
+var ownInbox=[], extInbox=[], ownReqs=[], extReqs=[], outUnsubs=[], lastErr="";
 var unsubs=[], friendUnsubs=[], beatT=null, partyT=null, tickT=null;
 var lastParty=null, status="loading", errMsg="";
 var sentAt={};               // friend uid -> ts of last invite from this page
@@ -133,6 +143,7 @@ function start(){
 }
 function stop(){
   unsubs.concat(friendUnsubs).forEach(function(f){ try{f();}catch(e){} });
+  outUnsubs.forEach(function(f){ try{f();}catch(e){} }); outUnsubs=[]; ownInbox=[]; extInbox=[]; ownReqs=[]; extReqs=[];
   unsubs=[]; friendUnsubs=[]; info={}; friends=[]; inbox=[]; me=null;
   reqs=[]; sent=[]; myDoc={}; qpSave=null; editName=false; joinIn=[]; pendingJoin=null;
   if(beatT)clearInterval(beatT); beatT=null;
@@ -154,9 +165,10 @@ function signedIn(u){
   unsubs.push(acct(u.uid).onSnapshot(function(snap){
     var d=snap.exists?snap.data():{};
     var list=(d.friends instanceof Array)?d.friends.slice():[];
-    inbox=(d.partyInbox instanceof Array)?d.partyInbox.slice():[];
+    ownInbox=(d.partyInbox instanceof Array)?d.partyInbox.slice():[];
     myDoc=d;
-    reqs=(d.friendRequests instanceof Array)?d.friendRequests.filter(function(r){ return r&&r.id&&r.from; }):[];
+    ownReqs=(d.friendRequests instanceof Array)?d.friendRequests.filter(function(r){ return r&&r.id&&r.from; }):[];
+    mergeBoxes();
     sent=(d.sentRequests instanceof Array)?d.sentRequests.filter(function(r){ return r&&r.id&&r.to; }):[];
     if(typeof d.username==="string"&&/^[a-z0-9_]{3,20}$/.test(d.username)&&d.username!==me.name){
       me.name=d.username; lsSet("mlf:name:"+u.uid,me.name);
@@ -167,7 +179,51 @@ function signedIn(u){
     if(list.join("\n")!==friends.join("\n")){ friends=list; watchFriends(); notifyFriends(); }
     pruneInbox(); render(); showNewInvites();
   },function(){ status="error"; errMsg="Friends are unavailable right now."; render(); }));
+  watchOutboxes(u.uid,email);
 }
+/* Requests, answers and invites friends left for this player in their own docs. */
+var outReqDocs=[], outOkDocs=[], outInvDocs=[];
+function watchOutboxes(uid,email){
+  var q=function(field,set){ try{
+    outUnsubs.push(db.collection("accounts").where(field,"array-contains",email).onSnapshot(function(snap){
+      var a=[]; snap.forEach(function(doc){ if(doc.id!==uid)a.push({id:doc.id,d:doc.data()}); }); set(a); mergeBoxes(); handleOutOks(); render(); showNewInvites();
+    },function(e){ console.warn("friends outbox "+field+":",e&&e.code); }));
+  }catch(e){} };
+  q("reqTo",function(a){ outReqDocs=a; });
+  q("okTo",function(a){ outOkDocs=a; });
+  q("invTo",function(a){ outInvDocs=a; });
+}
+var droppedExt={}; try{ droppedExt=JSON.parse(lsGet("mlf:dropx")||"{}"); }catch(e){}
+function mergeBoxes(){
+  if(!me)return;
+  var my=me.email, okIds=myDoc.okIds||[], noIds=myDoc.noIds||[];
+  extReqs=[];
+  outReqDocs.forEach(function(o){ var d=o.d||{};
+    (d.sentRequests||[]).forEach(function(r){
+      if(!r||r.to!==my||!r.id||okIds.indexOf(r.id)>=0||noIds.indexOf(r.id)>=0)return;
+      extReqs.push({id:r.id,type:"req",from:String(d.email||"").toLowerCase(),uid:o.id,name:(r.req&&r.req.name)||((d.presence||{}).name)||shortName(d.email),ts:r.ts||0,ext:1}); }); });
+  var seenR={}; reqs=[];
+  ownReqs.concat(extReqs).forEach(function(r){ var k=r.id+r.type; if(seenR[k])return; seenR[k]=1; reqs.push(r); });
+  extInbox=[];
+  outInvDocs.forEach(function(o){ var d=o.d||{};
+    (d.outInvites||[]).forEach(function(v){ if(!v||v.to!==my||!v.id||droppedExt[v.id])return;
+      extInbox.push({id:v.id,from:String(d.email||"").toLowerCase(),fromName:v.fromName||((d.presence||{}).name)||shortName(d.email),game:v.game,code:v.code,ts:v.ts,ext:1}); }); });
+  var seenI={}; inbox=[];
+  ownInbox.concat(extInbox).forEach(function(v){ if(!v||seenI[v.id])return; seenI[v.id]=1; inbox.push(v); });
+}
+/* A friend accepted a request this player sent: they say so in their own doc. */
+var outOkDone={};
+function handleOutOks(){
+  if(!me)return;
+  outOkDocs.forEach(function(o){ var d=o.d||{}, em=String(d.email||"").toLowerCase(), ids=d.okIds||[];
+    sent.forEach(function(s1){
+      if(s1.to!==em||ids.indexOf(s1.id)<0||outOkDone[s1.id])return;
+      outOkDone[s1.id]=1;
+      acct(me.uid).set({friends:FV.arrayUnion(em),sentRequests:FV.arrayRemove(s1),reqTo:FV.arrayRemove(em)},{merge:true})
+        .then(function(){ toast((s1.name||shortName(em))+" accepted your friend request"); }).catch(function(){ delete outOkDone[s1.id]; });
+    }); });
+}
+function errText(e){ var c=e&&(e.code||e.message)||""; return String(c).replace(/^firestore\//,""); }
 
 /* Presence heartbeat. merge:true also creates the doc (with its email, so
    friends can find it) for players who signed up but never saved a game. */
@@ -260,23 +316,27 @@ function addFriend(raw){
       if(q.empty)return "That player hasn't opened this site since signing up. Ask them to visit, then try again.";
       var uid=q.docs[0].id, name=raw.indexOf("@")<0?raw:((q.docs[0].data().presence||{}).name||shortName(email));
       var req={id:rid(),type:"req",from:me.email,uid:me.uid,name:me.name,ts:Date.now()};
-      return acct(uid).set({friendRequests:FV.arrayUnion(req)},{merge:true}).then(function(){
-        return acct(me.uid).set({sentRequests:FV.arrayUnion({id:req.id,to:email,uid:uid,name:name,ts:req.ts,req:req})},{merge:true});
-      }).then(function(){ return "ok:Friend request sent to "+name+"."; });
+      return acct(me.uid).set({sentRequests:FV.arrayUnion({id:req.id,to:email,uid:uid,name:name,ts:req.ts,req:req}),reqTo:FV.arrayUnion(email)},{merge:true}).then(function(){
+        acct(uid).set({friendRequests:FV.arrayUnion(req)},{merge:true}).catch(function(){});
+        return "ok:Friend request sent to "+name+".";
+      });
     });
-  }).catch(function(){ return "Couldn't send that request."; });
+  }).catch(function(e){ console.warn("add friend:",e); return "Couldn't send that request ("+errText(e)+"). Try again in a moment."; });
 }
 function acceptRequest(r){
   var ans={id:r.id,type:"ok",from:me.email,uid:me.uid,name:me.name,ts:Date.now()};
-  return acct(me.uid).set({friends:FV.arrayUnion(r.from),friendRequests:FV.arrayRemove(r)},{merge:true})
+  var upd={friends:FV.arrayUnion(r.from),okTo:FV.arrayUnion(r.from),okIds:FV.arrayUnion(r.id)};
+  if(!r.ext)upd.friendRequests=FV.arrayRemove(r);
+  return acct(me.uid).set(upd,{merge:true})
     .then(function(){ return r.uid?acct(r.uid).set({friendRequests:FV.arrayUnion(ans)},{merge:true}).catch(function(){}):null; });
 }
 function declineRequest(r){
-  acct(me.uid).set({friendRequests:FV.arrayRemove(r)},{merge:true}).catch(function(){});
+  var upd={noIds:FV.arrayUnion(r.id)}; if(!r.ext)upd.friendRequests=FV.arrayRemove(r);
+  acct(me.uid).set(upd,{merge:true}).catch(function(){});
   if(r.uid)acct(r.uid).set({friendRequests:FV.arrayUnion({id:r.id,type:"no",from:me.email,uid:me.uid,ts:Date.now()})},{merge:true}).catch(function(){});
 }
 function cancelRequest(s1){
-  acct(me.uid).set({sentRequests:FV.arrayRemove(s1)},{merge:true}).catch(function(){});
+  acct(me.uid).set({sentRequests:FV.arrayRemove(s1),reqTo:FV.arrayRemove(s1.to)},{merge:true}).catch(function(){});
   if(s1.uid&&s1.req)acct(s1.uid).set({friendRequests:FV.arrayRemove(s1.req)},{merge:true}).catch(function(){});
 }
 /* Answers to requests this player sent. An "ok" counts only if it matches a
@@ -310,17 +370,25 @@ function invite(fv,quiet){
   var inv={id:Math.random().toString(36).slice(2,10),from:me.email,fromName:me.name,game:game,code:p.code,ts:Date.now()};
   sentAt[fv.uid]=Date.now(); render();
   setTimeout(function(){ lastHtml=""; render(); },20100);
-  return acct(fv.uid).set({partyInbox:FV.arrayUnion(inv)},{merge:true})
-    .then(function(){ if(!quiet)toast("Invite sent to "+fv.name); return true; })
-    .catch(function(){ delete sentAt[fv.uid]; render(); if(!quiet)toast("Couldn't send that invite."); return false; });
+  var to=((info[fv.entry]||{}).email||(fv.entry.indexOf("@")>=0?fv.entry:"")).toLowerCase();
+  if(!to){ delete sentAt[fv.uid]; render(); if(!quiet)toast("Couldn't send that invite."); return Promise.resolve(false); }
+  // keep our outbox to the last few minutes' invites
+  var keep=(myDoc.outInvites||[]).filter(function(v){ return v&&v.ts&&Date.now()-v.ts<INVITE_TTL; });
+  keep.push({id:inv.id,to:to,game:inv.game,code:inv.code,ts:inv.ts,fromName:me.name});
+  var tos=[]; keep.forEach(function(v){ if(tos.indexOf(v.to)<0)tos.push(v.to); });
+  return acct(me.uid).set({outInvites:keep,invTo:tos},{merge:true})
+    .then(function(){ acct(fv.uid).set({partyInbox:FV.arrayUnion(inv)},{merge:true}).catch(function(){}); if(!quiet)toast("Invite sent to "+fv.name); return true; })
+    .catch(function(e){ console.warn("invite:",e); delete sentAt[fv.uid]; render(); if(!quiet)toast("Couldn't send that invite ("+errText(e)+")."); return false; });
 }
 function liveInvites(){
   return inbox.filter(function(i){ return i&&i.ts&&Date.now()-i.ts<INVITE_TTL&&GAMES[i.game]; })
     .sort(function(a,b){ return b.ts-a.ts; });
 }
-function dropInvite(inv){ if(me)acct(me.uid).set({partyInbox:FV.arrayRemove(inv)},{merge:true}).catch(function(){}); }
+function dropInvite(inv){
+  if(inv&&inv.ext){ droppedExt[inv.id]=Date.now(); for(var k in droppedExt)if(Date.now()-droppedExt[k]>INVITE_TTL*3)delete droppedExt[k]; lsSet("mlf:dropx",JSON.stringify(droppedExt)); mergeBoxes(); render(); return; }
+  if(me)acct(me.uid).set({partyInbox:FV.arrayRemove(inv)},{merge:true}).catch(function(){}); }
 function pruneInbox(){
-  inbox.forEach(function(i){ if(!i||!i.ts||Date.now()-i.ts>=INVITE_TTL)dropInvite(i); });
+  ownInbox.forEach(function(i){ if(!i||!i.ts||Date.now()-i.ts>=INVITE_TTL)dropInvite(i); });
 }
 /* Same game: hand the code to the game. Another game: open it with ?join=.
    A game can refuse (returns false) when the player is mid-run. */
