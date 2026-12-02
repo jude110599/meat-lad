@@ -1,6 +1,6 @@
 /* ═════════════ FRIENDS + PARTY INVITES (shared by every online game) ═════════════
    One friends list for the whole site, on the same Firebase account the menu,
-   Meat Lad, Beetdown and Alien Attack already sign into.
+   Meat Lad, Beetdown, Alien Attack and Gridlock already sign into.
 
    Everything lives on the player's existing accounts/{uid} document, so it
    works under the same Firestore rules the games already rely on:
@@ -61,7 +61,8 @@ var GAMES={
   beetdown:{name:"Beetdown",page:"beetdown.html",col:"#7bd94a"},
   pantry:{name:"Alien Attack",page:"pantry.html",col:"#4fc3ff"},
   starforge:{name:"Starforge",page:"starforge/",col:"#ffb03a"},
-  quackpot:{name:"Quackpot",page:"quackpot.html",col:"#ffd84a"}
+  quackpot:{name:"Quackpot",page:"quackpot.html",col:"#ffd84a"},
+  gridlock:{name:"Gridlock",page:"gridlock.html",col:"#1f6b46"}
 };
 
 /* Site root, from where this script was loaded (js/friends.js -> ../). */
