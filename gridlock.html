@@ -12885,6 +12885,13 @@ for(const ev of ["pointerup","keydown","click","change"]) window.addEventListene
 
 // ----- the network -----
 const PEER_PREFIX="gridlock-v1-", NET_MAX=4, IDSPAN=4000000;
+// how two players find a way to each other: several public STUN servers (so a phone on mobile data and a computer on
+// home Wi-Fi can usually find each other's outside address), plus relay (TURN) servers for networks where a direct
+// link can't be made. A relay of your own can be added under TURN_EXTRA
+const TURN_EXTRA=[];
+const ICE=[{urls:["stun:stun.l.google.com:19302","stun:stun1.l.google.com:19302","stun:stun2.l.google.com:19302"]},{urls:"stun:stun.cloudflare.com:3478"},
+  {urls:["stun:global.stun.twilio.com:3478","stun:stun.nextcloud.com:443"]},
+  {urls:["turn:eu-0.turn.peerjs.com:3478","turn:us-0.turn.peerjs.com:3478"],username:"peerjs",credential:"peerjsp"}].concat(TURN_EXTRA);
 const MPCOL=["#e2493a","#2f7de1","#2fa55a","#d99a1f"];
 let peerLibP=null;
 function loadPeerLib(){
@@ -12907,7 +12914,7 @@ const NET={
     for(const K of EK) this.sentK[K]=new Map(); curDraw(); mpUI(); },
   _mkPeer(id){
     return loadPeerLib().then(ok=>{ if(!ok) throw new Error("offline");
-      return new Promise((res1,rej)=>{ let p; try{ p=id?new Peer(id,{debug:0}):new Peer({debug:0}); }catch(e){ return rej(e); }
+      return new Promise((res1,rej)=>{ let p; const o={debug:0,config:{iceServers:ICE,sdpSemantics:"unified-plan"}}; try{ p=id?new Peer(id,o):new Peer(o); }catch(e){ return rej(e); }
         let done=false; p.on("open",()=>{ if(!done){ done=true; res1(p); } }); p.on("error",e=>{ if(!done){ done=true; rej(e); } });
         setTimeout(()=>{ if(!done){ done=true; rej(new Error("timeout")); } },11000); }); }); },
   hostRoom(){
@@ -12933,10 +12940,15 @@ const NET={
     this.busy=true; mpErr("Joining "+code+"..."); mpUI();
     this._mkPeer(null).then(p=>{
       this.reset(); Object.assign(this,{peer:p,myId:p.id,busy:true});
-      const c=p.connect(PEER_PREFIX+code,{reliable:true}); let ok=false;
-      c.on("open",()=>{ ok=true; Object.assign(this,{busy:false,on:true,guest:true,code}); this._wire(c); mpErr(""); mpUI(); this._send(c,{t:"hi",n:nameNow()}); });
-      c.on("error",()=>{ if(!ok){ this.busy=false; mpErr("No room with that code."); mpUI(); } });
-      setTimeout(()=>{ if(!ok){ this.busy=false; mpErr("No room with that code."); mpUI(); try{ p.destroy(); }catch(e){} } },9000);
+      const c=p.connect(PEER_PREFIX+code,{reliable:true}); let ok=false, gone=false;
+      const fail=msg=>{ if(ok||gone) return; gone=true; try{ p.destroy(); }catch(e){} if(this.peer!==p) return; this.peer=null; this.busy=false; mpErr(msg); mpUI(); };
+      // no room by that name answers straight away; a room that's there but can't be reached takes longer to say so
+      p.on("error",e=>{ if(e&&e.type==="peer-unavailable") fail("No room with the code "+code+". Check the code, and that the host still has the room open."); });
+      mpErr("Found the network, connecting to "+code+"...");
+      c.on("open",()=>{ if(gone) return; ok=true; Object.assign(this,{busy:false,on:true,guest:true,code}); this._wire(c); mpErr(""); mpUI(); this._send(c,{t:"hi",n:nameNow()}); });
+      c.on("error",()=>fail("Couldn't connect to "+code+"."));
+      setTimeout(()=>{ if(!ok&&!gone&&this.peer===p) mpErr("Still connecting to "+code+"... (this can take a while across different networks)"); },8000);
+      setTimeout(()=>fail("Couldn't reach "+code+"'s computer. The room is there, but your networks won't link up directly. Try both being on the same Wi-Fi, or turn off a VPN, then try again."),30000);
     }).catch(()=>{ this.busy=false; mpErr("Couldn't reach the matchmaker."); mpUI(); });
   },
   _accept(c){
